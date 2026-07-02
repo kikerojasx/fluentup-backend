@@ -1,0 +1,9 @@
+from typing import Protocol
+
+from src.modules.users.types.users_types import UserProfile, CreateUserProfileRequest
+
+
+class UsersRepository(Protocol):
+    async def get_by_id(self, user_id: str) -> UserProfile | None: ...
+    async def create(self, request: CreateUserProfileRequest) -> UserProfile: ...
+    async def update(self, user_id: str, request: CreateUserProfileRequest) -> UserProfile: ...
