@@ -180,3 +180,85 @@ async def test_unknown_kid_refetches_then_rejects_401(auth_header, jwks_factory)
             await get_current_user(_credentials(auth_header(kid="ghost-kid")))
     _assert_401(exc_info)
     assert route.call_count == 2
+
+
+async def test_stale_cache_served_when_refresh_fails(
+    auth_header, jwks_factory, monkeypatch
+) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(JWKS_URL).mock(
+            side_effect=[
+                httpx.Response(200, json=jwks_factory()),
+                httpx.ConnectError("unreachable"),
+            ]
+        )
+        await get_current_user(_credentials(auth_header()))
+        # Age the cache beyond its TTL so the next request must refresh.
+        monkeypatch.setattr(
+            jwt_module,
+            "_jwks_fetched_at",
+            jwt_module._jwks_fetched_at - jwt_module.JWKS_CACHE_TTL_SECONDS - 1,
+        )
+        payload = await get_current_user(_credentials(auth_header()))
+    assert payload["sub"] == "user-123"
+    assert route.call_count == 2
+
+
+async def test_failure_negative_cache_avoids_refetch(auth_header) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(JWKS_URL).mock(side_effect=httpx.ConnectError("unreachable"))
+        with pytest.raises(HTTPException) as first_exc:
+            await get_current_user(_credentials(auth_header()))
+        # Within JWKS_FAILURE_RETRY_SECONDS the second request must not hit
+        # the network again: it fails fast with the same 503.
+        with pytest.raises(HTTPException) as second_exc:
+            await get_current_user(_credentials(auth_header()))
+    _assert_503(first_exc)
+    _assert_503(second_exc)
+    assert route.call_count == 1
+
+
+async def test_unknown_kid_refetch_throttled(auth_header, jwks_factory) -> None:
+    # Two unknown-kid requests inside the min interval cause exactly one
+    # forced refetch on top of the initial fetch: call_count stays at 2.
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(JWKS_URL).mock(
+            return_value=httpx.Response(200, json=jwks_factory(kid="some-other-kid"))
+        )
+        for _ in range(2):
+            with pytest.raises(HTTPException) as exc_info:
+                await get_current_user(_credentials(auth_header(kid="ghost-kid")))
+            _assert_401(exc_info)
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize("keys", [["x"], [None]])
+async def test_jwks_non_dict_key_elements_503(auth_header, keys) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        router.get(JWKS_URL).mock(
+            return_value=httpx.Response(200, json={"keys": keys})
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(_credentials(auth_header()))
+    _assert_503(exc_info)
+    assert jwt_module._jwks_cache is None
+
+
+async def test_kid_less_token_401_after_single_refetch(
+    auth_header, jwks_factory, private_key
+) -> None:
+    now = int(time.time())
+    token = pyjwt.encode(
+        {"sub": "user-123", "aud": "authenticated", "iat": now, "exp": now + 3600},
+        private_key,
+        algorithm="RS256",
+    )
+    credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(JWKS_URL).mock(
+            return_value=httpx.Response(200, json=jwks_factory())
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(credentials)
+    _assert_401(exc_info)
+    assert route.call_count == 2
