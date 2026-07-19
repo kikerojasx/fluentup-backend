@@ -59,6 +59,15 @@ def auth_header(private_key: rsa.RSAPrivateKey) -> Callable[..., dict[str, str]]
     return make
 
 
+@pytest.fixture(autouse=True)
+def reset_jwks_cache():
+    from src.common.security.jwt import _reset_jwks_cache_for_testing
+
+    _reset_jwks_cache_for_testing()
+    yield
+    _reset_jwks_cache_for_testing()
+
+
 @pytest.fixture
 async def client() -> httpx.AsyncClient:
     from src.main import app
